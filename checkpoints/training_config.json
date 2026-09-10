@@ -1,0 +1,52 @@
+{
+    "batch_size": 1,
+    "ckpt_path": "./checkpoints/fish_finetuned_hparam_v1",
+    "clean_kubric": false,
+    "crop_size": [
+        384,
+        512
+    ],
+    "csv_annotations_path": "/home/vkallaku/co-tracker/points.csv",
+    "dataset_root": "/home/vkallaku/co-tracker/DeepFishVideos/train",
+    "debug": false,
+    "dont_use_augs": false,
+    "eval_datasets": [
+        "tapvid_davis_first"
+    ],
+    "eval_max_seq_len": 1000,
+    "evaluate_every_n_epoch": 1,
+    "limit_samples": 58,
+    "loss_only_for_visible_pts": false,
+    "lr": 0.0001,
+    "mixed_precision": true,
+    "model_name": "cotracker_three",
+    "model_stride": 4,
+    "num_nodes": 1,
+    "num_steps": 5000,
+    "num_virtual_tracks": 64,
+    "num_workers": 4,
+    "offline_model": true,
+    "random_frame_rate": true,
+    "random_number_traj": false,
+    "random_seq_len": false,
+    "real_data_filter_sift": true,
+    "real_data_filter_superpoint": false,
+    "real_data_splits": [
+        0
+    ],
+    "restore_ckpt": "./checkpoints/baseline_offline.pth",
+    "sample_vis_1st_frame": false,
+    "save_every_n_epoch": 10,
+    "save_freq": 50,
+    "sequence_len": 60,
+    "skip_eval": true,
+    "sliding_window_len": 8,
+    "train_grid_size": 5,
+    "train_iters": 4,
+    "train_only_visible_points": false,
+    "train_sift_size": 0,
+    "traj_per_sample": 256,
+    "uniform_query_sampling_method": false,
+    "validate_at_start": true,
+    "wdecay": 1e-05
+}

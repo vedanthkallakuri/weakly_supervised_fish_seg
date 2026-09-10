@@ -1,0 +1,251 @@
+diff --git a/lmpm/data/datasets/builtin.py b/lmpm/data/datasets/builtin.py
+index 93d9aaf..c7951af 100755
+--- a/lmpm/data/datasets/builtin.py
++++ b/lmpm/data/datasets/builtin.py
+@@ -15,6 +15,14 @@ _PREDEFINED_SPLITS_mevis = {
+                  "mevis/valid_u/meta_expressions.json"),
+     "mevis_test": ("mevis/valid",
+                   "mevis/valid/meta_expressions.json"),
++    "mevis_cotracker_pred": ("mevis/cotracker_pred",
++                  "mevis/cotracker_pred/meta_expressions.json"),
++    "mevis_cotracker_pred_run1_normal": ("mevis/cotracker_pred",
++                  "mevis/cotracker_pred_run1_normal/meta_expressions.json"),
++    "mevis_cotracker_pred_run2_trainonly": ("mevis/cotracker_pred",
++                  "mevis/cotracker_pred_run2_trainonly/meta_expressions.json"),
++    "mevis_cotracker_pred_hparam_v1": ("mevis/cotracker_pred",
++                  "mevis/cotracker_pred_hparam_v1/meta_expressions.json"),
+ }
+ 
+ 
+diff --git a/lmpm/evaluation/evaluator.py b/lmpm/evaluation/evaluator.py
+index 3442adb..a0b2348 100644
+--- a/lmpm/evaluation/evaluator.py
++++ b/lmpm/evaluation/evaluator.py
+@@ -13,6 +13,7 @@ from detectron2.utils.logger import log_every_n_seconds
+ import os
+ import numpy as np
+ from PIL import Image
++import pandas as pd
+ 
+ 
+ class DatasetEvaluator:
+@@ -103,8 +104,59 @@ class DatasetEvaluators(DatasetEvaluator):
+         return results
+ 
+ 
++def load_point_labels(csv_path):
++    """
++    Returns a dict: { filename (e.g. '7117_..._f000000.png') -> list of (x, y) tuples }
++    """
++    df = pd.read_csv(csv_path, dtype=str)
++    point_map = {}
++    for _, row in df.iterrows():
++        fname = row['filename'].strip()
++        pts = []
++        if pd.notna(row['points']) and row['points'].strip():
++            for pair in row['points'].strip().split(';'):
++                x, y = pair.strip().split(',')
++                pts.append((int(x), int(y)))
++        point_map[fname] = pts
++    return point_map
++
++
++def mask_contains_any_point(mask, points):
++    """
++    mask: 2D numpy bool/float array (H, W)
++    points: list of (x, y) tuples  — note: x=col, y=row
++    Returns True if any point lands on a foreground pixel.
++    """
++    h, w = mask.shape
++    for (x, y) in points:
++        if 0 <= y < h and 0 <= x < w:
++            if mask[y, x]:  # foreground
++                return True
++    return False
++
++
++# Below this fraction of the frame's pixels, a mask is treated as "little to no
++# foreground" (matches the speck-filtering convention in generate_pseudolabels_utils).
++MIN_FG_AREA_FRACTION = 0.0001
++
++
++def pick_largest_area_candidate(topk_masks, j):
++    """
++    Among the K candidate masks for frame j, returns the one with the largest
++    foreground area. Many low-ranked candidates are small/partial fragments
++    (fins, spurious regions), so picking by median area skews toward those
++    fragments rather than a complete fish; the largest candidate is the more
++    robust proxy for "a full fish blob" when no point can disambiguate.
++    """
++    masks = [topk_masks[k, j].cpu().numpy() for k in range(topk_masks.shape[0])]
++    areas = [float(m.sum()) for m in masks]
++    best_idx = int(np.argmax(areas))
++    return masks[best_idx]
++
++
+ def inference_on_dataset(
+-    model, data_loader, evaluator: Union[DatasetEvaluator, List[DatasetEvaluator], None], save_dir
++    model, data_loader, evaluator: Union[DatasetEvaluator, List[DatasetEvaluator], None], save_dir,
++    point_labels_csv=None, cotracker_points_csv=None
+ ):
+     """
+     Run model on the data_loader and evaluate the metrics with evaluator.
+@@ -130,6 +182,9 @@ def inference_on_dataset(
+     logger = logging.getLogger(__name__)
+     logger.info("Start inference on {} batches".format(len(data_loader)))
+ 
++    point_map = load_point_labels(point_labels_csv) if point_labels_csv else {}
++    cotracker_point_map = load_point_labels(cotracker_points_csv) if cotracker_points_csv else {}
++
+     total = len(data_loader)  # inference data loader must have a fixed length
+     # if evaluator is None:
+     #     # create a no-op evaluator
+@@ -174,6 +229,127 @@ def inference_on_dataset(
+                 file_name = frame_name.split('/')[-1][:-4]
+                 save_file = os.path.join(save_path, file_name + ".png")
+                 mask.save(save_file)
++            
++            if 'all_pred_masks' in outputs:
++                topk_masks = outputs['all_pred_masks']
++                topk_scores = outputs['all_pred_scores']
++                
++                for k in range(topk_masks.shape[0]):
++                    candidate_save_path = os.path.join(
++                        save_dir, inputs[0]["video_name"], inputs[0]["exp_id"], f"candidate_{k}"
++                    )
++                    os.makedirs(candidate_save_path, exist_ok=True)
++
++                    with open(os.path.join(candidate_save_path, "score.txt"), "w") as f:
++                        f.write(str(topk_scores[k]))
++
++                    for j in range(video_len):
++                        frame_name = frames[j]
++                        mask = topk_masks[k, j].cpu().numpy().astype(np.float32)
++                        mask = Image.fromarray(mask * 255).convert('L')
++                        file_name = frame_name.split('/')[-1][:-4]
++                        mask.save(os.path.join(candidate_save_path, file_name + ".png"))
++            
++                if point_map:
++                    point_combined_path = os.path.join(save_path, "point_combined")
++                    os.makedirs(point_combined_path, exist_ok=True)
++
++                    for j in range(video_len):
++                        frame_name = frames[j]
++                        file_name = frame_name.split('/')[-1][:-4]
++                        png_name = file_name + ".png"
++
++                        # Look up points for this frame
++                        points = point_map.get(png_name, [])
++
++                        # Find which candidate masks contain at least one point
++                        selected_masks = []
++                        for k in range(topk_masks.shape[0]):
++                            mask_np = topk_masks[k, j].cpu().numpy()  # (H, W) bool
++                            if len(points) == 0 or mask_contains_any_point(mask_np, points):
++                                selected_masks.append(mask_np)
++
++                        if selected_masks:
++                            # Union of all selected candidate masks
++                            combined = np.zeros_like(selected_masks[0], dtype=bool)
++                            for m in selected_masks:
++                                combined = np.logical_or(combined, m)
++                        else:
++                            # No candidate contained a point — fall back to best mask
++                            combined = all_pred_masks[j].cpu().numpy().astype(bool)
++
++                        combined_img = Image.fromarray(
++                            combined.astype(np.float32) * 255
++                        ).convert('L')
++                        combined_img.save(os.path.join(point_combined_path, png_name))
++
++                if cotracker_point_map:
++                    cotracker_combined_path = os.path.join(save_path, "point_combined_cotracker")
++                    cotracker_best_path = os.path.join(save_path, "point_best_cotracker")
++                    cotracker_union2_path = os.path.join(save_path, "point_union2_cotracker")
++                    os.makedirs(cotracker_combined_path, exist_ok=True)
++                    os.makedirs(cotracker_best_path, exist_ok=True)
++                    os.makedirs(cotracker_union2_path, exist_ok=True)
++
++                    for j in range(video_len):
++                        frame_name = frames[j]
++                        file_name = frame_name.split('/')[-1][:-4]
++                        png_name = file_name + ".png"
++
++                        # Look up CoTracker-predicted points for this frame (no GT involved)
++                        points = cotracker_point_map.get(png_name, [])
++
++                        # Find which candidate masks contain at least one predicted point,
++                        # in descending score order (k=0 is the highest-scoring candidate).
++                        matched_ks = []
++                        if points:
++                            for k in range(topk_masks.shape[0]):
++                                mask_np = topk_masks[k, j].cpu().numpy()  # (H, W) bool
++                                if mask_contains_any_point(mask_np, points):
++                                    matched_ks.append(k)
++
++                        min_fg_pixels = topk_masks.shape[-2] * topk_masks.shape[-1] * MIN_FG_AREA_FRACTION
++
++                        def masks_for(ks):
++                            return [topk_masks[k, j].cpu().numpy() for k in ks]
++
++                        def union_of(masks):
++                            if not masks:
++                                return None
++                            combined = np.zeros_like(masks[0], dtype=bool)
++                            for m in masks:
++                                combined = np.logical_or(combined, m)
++                            return combined
++
++                        # Variant 1 (existing): union of ALL matching candidates.
++                        combined = union_of(masks_for(matched_ks))
++                        if combined is None or combined.sum() < min_fg_pixels:
++                            combined = pick_largest_area_candidate(topk_masks, j)
++                        Image.fromarray(combined.astype(np.float32) * 255).convert('L').save(
++                            os.path.join(cotracker_combined_path, png_name)
++                        )
++
++                        # Variant 2: single best-scoring matching candidate (no union), to
++                        # avoid over-merging overlapping/fragment candidates that both
++                        # happen to contain the tracked point.
++                        best = masks_for(matched_ks[:1])
++                        best_combined = union_of(best)
++                        if best_combined is None or best_combined.sum() < min_fg_pixels:
++                            best_combined = pick_largest_area_candidate(topk_masks, j)
++                        Image.fromarray(best_combined.astype(np.float32) * 255).convert('L').save(
++                            os.path.join(cotracker_best_path, png_name)
++                        )
++
++                        # Variant 3: union of at most the top-2 highest-scoring matches
++                        # (a middle ground between the full union and the single best).
++                        union2 = masks_for(matched_ks[:2])
++                        union2_combined = union_of(union2)
++                        if union2_combined is None or union2_combined.sum() < min_fg_pixels:
++                            union2_combined = pick_largest_area_candidate(topk_masks, j)
++                        Image.fromarray(union2_combined.astype(np.float32) * 255).convert('L').save(
++                            os.path.join(cotracker_union2_path, png_name)
++                        )
++
+             total_compute_time += time.perf_counter() - start_compute_time
+ 
+             start_eval_time = time.perf_counter()
+diff --git a/train_net_lmpm.py b/train_net_lmpm.py
+index 4f05484..4d9a6dc 100755
+--- a/train_net_lmpm.py
++++ b/train_net_lmpm.py
+@@ -253,7 +253,15 @@ class Trainer(DefaultTrainer):
+                     continue
+             with autocast():
+                 output_folder = os.path.join(cfg.OUTPUT_DIR, "inference")
+-                results_i = inference_on_dataset(model, data_loader, evaluator, output_folder)
++                point_labels_csv = os.environ.get(
++                    "LMPM_POINT_LABELS_CSV",
++                    "/home/vkallaku/MeVis_Baseline/DeepFish/Localization/points.csv",
++                )
++                cotracker_points_csv = os.environ.get(
++                    "LMPM_COTRACKER_POINTS_CSV",
++                    "/home/vkallaku/co-tracker/points_cotracker_001200_segtest.csv",
++                )
++                results_i = inference_on_dataset(model, data_loader, evaluator, output_folder, point_labels_csv, cotracker_points_csv)
+             results[dataset_name] = results_i
+             if comm.is_main_process():
+                 assert isinstance(

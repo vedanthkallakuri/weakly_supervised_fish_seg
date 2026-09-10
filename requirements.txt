@@ -1,0 +1,21 @@
+# Core — stages 4-6 (selection, RAFT refinement, post-processing) + evaluation.
+# These are all this repo needs to run on its own, given a DeepFish checkout,
+# the eval videos, and an LMPM++ inference directory.
+#
+# Versions below are the ones used for the paper; nearby versions should be fine.
+# Install torch/torchvision for your CUDA build first (see pytorch.org) if the
+# default wheels don't match your driver.
+
+torch==2.4.1
+torchvision==0.19.1          # provides the RAFT (raft_small) optical-flow model
+numpy==1.24.4
+opencv-python==4.10.0.84
+scipy==1.10.1                # scripts/09_fill_holes.py  (ndimage.binary_fill_holes)
+
+# Stage 2 only (LLM referring expressions). Skip if you use the shipped
+# assets/meta_expressions.json.
+openai>=1.0
+
+# Stage 1 (CoTracker3 fine-tuning / point extraction) and stage 3 (LMPM++)
+# have their own dependency sets — install them from the upstream repos.
+# See SETUP.md.

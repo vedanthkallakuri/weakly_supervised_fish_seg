@@ -1,0 +1,29 @@
+# pipeline outputs
+outputs/
+results/
+*_magnitude_cache/
+
+# model weights (see checkpoints/README.md)
+*.pth
+*.pt
+*.pkl
+*.ckpt
+
+# python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+
+# editor / OS
+.vscode/
+.idea/
+.DS_Store
+*.swp
+
+# secrets
+.env

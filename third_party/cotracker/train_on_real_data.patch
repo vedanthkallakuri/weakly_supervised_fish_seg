@@ -1,0 +1,624 @@
+diff --git a/train_on_real_data.py b/train_on_real_data.py
+index 72fc565..56ce295 100644
+--- a/train_on_real_data.py
++++ b/train_on_real_data.py
+@@ -1,9 +1,6 @@
+ # Copyright (c) Meta Platforms, Inc. and affiliates.
+ # All rights reserved.
+ 
+-# This source code is licensed under the license found in the
+-# LICENSE file in the root directory of this source tree.
+-
+ import os
+ import random
+ import torch
+@@ -24,7 +21,11 @@ from torch.cuda.amp import GradScaler
+ 
+ from pytorch_lightning.lite import LightningLite
+ 
+-from cotracker.models.bootstap_predictor import TAPIRPredictor
++from torchvision.models.optical_flow import raft_large
++from torchvision import transforms
++from torchvision.transforms import functional
++from torchvision.utils import flow_to_image
++
+ from cotracker.models.core.cotracker.cotracker import CoTracker2
+ from cotracker.models.core.cotracker.cotracker3_offline import CoTrackerThreeOffline
+ from cotracker.models.core.cotracker.cotracker3_online import CoTrackerThreeOnline
+@@ -72,110 +73,239 @@ def fetch_optimizer(args, model):
+     return optimizer, scheduler
+ 
+ 
+-def forward_batch(batch, model, args, teacher_models):
++def compute_flow_magnitudes_gpu(video, raft_model):
++    T, C, H, W = video.shape
++    flow_mags = torch.zeros(T, H, W, device=video.device)
++    
++    video_norm = (video.float() / 255.0) * 2 - 1
++
++    for t in range(T - 1):
++        frame1 = video_norm[t:t+1]
++        frame2 = video_norm[t+1:t+2]
++        flow = raft_model(frame1, frame2)[-1]
++        magnitude = torch.sqrt(flow[0, 0]**2 + flow[0, 1]**2)
++        flow_mags[t] = magnitude
++
++    if T > 1:
++        flow_mags[-1] = flow_mags[-2]
++    return flow_mags
++
++def visualize_flow_mags(video, flow_mags, save_path="flow_debug.mp4"):
++    """
++    video: [T, 3, H, W] uint8 tensor
++    flow_mags: [T, H, W] float tensor
++    """
++    import cv2
++    import numpy as np
++    
++    T, H, W = flow_mags.shape
++    writer = cv2.VideoWriter(
++        save_path,
++        cv2.VideoWriter_fourcc(*'mp4v'),
++        5,  # fps - slow so you can see each frame
++        (W * 2, H)  # side by side: original | flow
++    )
++    
++    video_np = video.cpu().numpy()          # [T, 3, H, W]
++    flow_np = flow_mags.cpu().numpy()       # [T, H, W]
++    
++    # Normalize flow to 0-255 for visualization
++    flow_max = flow_np.max()
++    flow_min = flow_np.min()
++    print(f"Flow magnitude range: min={flow_min:.3f}, max={flow_max:.3f}, mean={flow_np.mean():.3f}")
++    
++    for t in range(T):
++        # Original frame
++        frame = video_np[t].transpose(1, 2, 0).astype(np.uint8)  # [H, W, 3]
++        frame_bgr = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
++        
++        # Flow magnitude as heatmap
++        flow_norm = ((flow_np[t] - flow_min) / (flow_max - flow_min + 1e-8) * 255).astype(np.uint8)
++        flow_color = cv2.applyColorMap(flow_norm, cv2.COLORMAP_JET)
++        # blue = low flow (background/caustics), red = high flow (fish)
++        
++        # Side by side
++        combined = np.concatenate([frame_bgr, flow_color], axis=1)
++        
++        # Add frame number and flow stats
++        cv2.putText(combined, f"Frame {t} | max_flow={flow_np[t].max():.1f}", 
++                    (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255,255,255), 2)
++        
++        writer.write(combined)
++    
++    writer.release()
++    print(f"Saved flow visualization to {save_path}")
++
++def forward_batch(batch, model, args, teacher_models, raft_model=None):
+     video = batch.video
+     trajs_g = batch.trajectory
+     vis_g = batch.visibility
+     valids = batch.valid
++    has_gt_points = getattr(batch, 'has_gt_points', None)
++    seq_name = getattr(batch, 'seq_name', None)
++    
++    with torch.no_grad():
++        flow_mags = compute_flow_magnitudes_gpu(video[0], raft_model)  # [T, H, W]
++    
++    # if not hasattr(forward_batch, '_flow_visualized_videos'):
++    #     forward_batch._flow_visualized_videos = set()
++
++    # # Clean seq_name for use as filename
++    # video_name = Path(seq_name[0] if isinstance(seq_name, list) else seq_name).stem
++
++    # if video_name not in forward_batch._flow_visualized_videos:
++    #     forward_batch._flow_visualized_videos.add(video_name)
++        
++    #     print(f"video[0] shape: {video[0].shape}, dtype: {video[0].dtype}, range: [{video[0].min()}, {video[0].max()}]")
++    #     print(f"flow_mags shape: {flow_mags.shape}, range: [{flow_mags.min():.3f}, {flow_mags.max():.3f}]")
++        
++    #     visualize_flow_mags(
++    #         video[0].cpu(),
++    #         flow_mags.cpu(),
++    #         save_path=f"./flow_debug_{video_name}.mp4"
++    #     )
++    #     print(f"Flow debug saved to flow_debug_{video_name}.mp4")
++
++
+     B, T, C, H, W = video.shape
+     assert C == 3
+     B, T, N, D = trajs_g.shape
+     device = video.device
+-    failed_sample = False
+-    if args.real_data_filter_sift:
+-        queries = get_sift_sampled_pts(video, N, T, [H, W], device=device)
++    
++    if has_gt_points is None or not has_gt_points.bool().any():
++        logging.info(f"Skipping batch - no CSV GT annotations found")
++        return {
++            "flow": {
++                "loss": torch.tensor(0.0, device=device, requires_grad=True),
++                "predictions": torch.zeros(1, 1, 2, device=device),
++                "queries": torch.zeros(1, 1, 3, device=device),
++                "query_frame": torch.zeros(1, dtype=torch.int32, device=device)
++            },
++            "visibility": {"predictions": torch.zeros(1, 1, device=device)}
++        }
+ 
++    has_gt_points = has_gt_points.bool()
++    
++    # Sample query points - gracefully fallback if feature extraction fails
++    if args.real_data_filter_sift:
++        first_gt_frame = has_gt_points[0].nonzero()[0].item()
++        gt_pts = trajs_g[0, first_gt_frame]  # [N, 2] - all points at first GT frame
++        gt_vis_frame = vis_g[0, first_gt_frame]  # [N] - which points are valid
++        num_gt_pts = (gt_vis_frame > 0.5).sum().item()  # count of real GT points
++
++        queries = torch.zeros(1, N, 3, device=device)
++        queries[0, :num_gt_pts, 0] = first_gt_frame  # query frame index
++        queries[0, :num_gt_pts, 1:] = gt_pts[:num_gt_pts]  # x, y coordinates
++        
++    elif args.real_data_filter_superpoint:
++        queries = get_superpoint_sampled_pts(video, N, T, [H, W], device=device)
+         if queries.shape[1] < N:
+             logging.warning(
+-                f"SIFT wasn't able to extract enough features: {queries.shape[1]}"
++                f"SuperPoint extracted only {queries.shape[1]}/{N} features, falling back to uniform"
+             )
+-            failed_sample = True
+-            queries = get_uniformly_sampled_pts(N, T, [H, W], device=device)
+-    elif args.real_data_filter_superpoint:
+-        queries = get_superpoint_sampled_pts(video, N, T, [H, W], device=device)
+ 
+-        if queries.shape[1] < N:
+-            logging.warning("SuperPoint wasn't able to extract enough features")
+-            failed_sample = True
+             queries = get_uniformly_sampled_pts(N, T, [H, W], device=device)
+     else:
+         queries = get_uniformly_sampled_pts(N, T, [H, W], device=device)
+-    # Inference with additional points sampled on a regular grid usually makes predictions better.
+-    # So we sample these points and discard them thereafter
+ 
+     teacher_model_ind = random.choice(range(len(teacher_models)))
+-
+     teacher_model_type, teacher_model = teacher_models[teacher_model_ind]
+-    uniform_size = grid_size = sift_size = 0
+-    queries_cat = queries.clone()
+-    if "online" in teacher_model_type:
+-        grid_size = args.train_grid_size
+-        sift_size = args.train_sift_size
+-        if grid_size > 0:
+-            xy = get_points_on_a_grid(grid_size, [H, W], device=device)
+-            xy = torch.cat([torch.zeros_like(xy[:, :, :1]), xy], dim=2)  #
+-            queries_cat = torch.cat([queries_cat, xy], dim=1)  #
+-
+-        if sift_size > 0:
+-            xy = get_sift_sampled_pts(video, sift_size, T, [H, W], device=device)
+-            if xy.shape[1] == sift_size:
+-                queries_cat = torch.cat([queries_cat, xy], dim=1)  #
+-            else:
+-                sift_size = 0
+-    elif "offline" in teacher_model_type:
+-        uniform_size = 100
+-        if uniform_size > 0:
+-            xy = get_uniformly_sampled_pts(uniform_size, T, [H, W], device=device)
+-            queries_cat = torch.cat([queries_cat, xy], dim=1)  #
+-    elif teacher_model_type == "tapir":
+-        pass
+-    else:
+-        raise ValueError(f"Model type {teacher_model_type} doesn't exist")
+-
+-    if "cotracker_three" in teacher_model_type:
+-        with torch.no_grad():
+-            (
+-                trajs_g,
+-                vis_g,
+-                confidence,
+-                __,
+-            ) = teacher_model(video, queries_cat)
+-    else:
+-        with torch.no_grad():
+-            trajs_g, vis_g, *_ = teacher_model(video, queries_cat)
+-            confidence = torch.ones_like(vis_g)
+-
+-    # discarding additional points
+-    if sift_size > 0 or grid_size > 0 or uniform_size > 0:
+-        trajs_g = trajs_g[:, :, : -(grid_size**2) - sift_size - uniform_size]
+-        vis_g = vis_g[:, :, : -(grid_size**2) - sift_size - uniform_size]
+-        confidence = confidence[:, :, : -(grid_size**2) - sift_size - uniform_size]
++    # uniform_size = grid_size = sift_size = 0
++    # queries_cat = queries.clone()
++    
++    # if "online" in teacher_model_type:
++    #     grid_size = args.train_grid_size
++    #     sift_size = args.train_sift_size
++    #     if grid_size > 0:
++    #         xy = get_points_on_a_grid(grid_size, [H, W], device=device)
++    #         xy = torch.cat([torch.zeros_like(xy[:, :, :1]), xy], dim=2)
++    #         queries_cat = torch.cat([queries_cat, xy], dim=1)
++
++    #     if sift_size > 0:
++    #         xy = get_sift_sampled_pts(video, sift_size, T, [H, W], device=device)
++    #         if xy.shape[1] == sift_size:
++    #             queries_cat = torch.cat([queries_cat, xy], dim=1)
++    #         else:
++    #             sift_size = 0
++    # elif "offline" in teacher_model_type:
++    #     uniform_size = 100
++    #     if uniform_size > 0:
++    #         xy = get_uniformly_sampled_pts(uniform_size, T, [H, W], device=device)
++    #         queries_cat = torch.cat([queries_cat, xy], dim=1)
++    # elif teacher_model_type == "tapir":
++    #     pass
++    # else:
++    #     raise ValueError(f"Model type {teacher_model_type} doesn't exist")
++
++    # # Get teacher model predictions
++    # if "cotracker_three" in teacher_model_type:
++    #     with torch.no_grad():
++    #         teacher_trajs, teacher_vis, confidence, __ = teacher_model(video, queries_cat)
++    # else:
++    #     with torch.no_grad():
++    #         teacher_trajs, teacher_vis, *_ = teacher_model(video, queries_cat)
++    #         confidence = torch.ones_like(teacher_vis)
++
++    # # Discard additional points from teacher model
++    # if sift_size > 0 or grid_size > 0 or uniform_size > 0:
++    #     teacher_trajs = teacher_trajs[:, :, : -(grid_size**2) - sift_size - uniform_size]
++    #     teacher_vis = teacher_vis[:, :, : -(grid_size**2) - sift_size - uniform_size]
++    #     confidence = confidence[:, :, : -(grid_size**2) - sift_size - uniform_size]
++
++    # Per-frame hybrid supervision
++    # For frames with GT points, use those; for frames without, use teacher predictions
++    
++    # logging.info(has_gt_points)
++    if has_gt_points is not None:
++        has_gt_points = has_gt_points.bool()
++        # has_gt_points is [B, T] - True if frame has GT, False otherwise
++        gt_mask = has_gt_points.unsqueeze(-1).unsqueeze(-1).float()  # [B, T, 1, 1]
++        
++        # Blend GT and teacher predictions based on availability
++        # trajs_g = gt_mask * trajs_g + (1 - gt_mask) * teacher_trajs
++        trajs_g = gt_mask * trajs_g
++        # vis_g = has_gt_points.unsqueeze(-1).float() * vis_g + \
++        #         (~has_gt_points).unsqueeze(-1).float() * teacher_vis
++        vis_g = has_gt_points.unsqueeze(-1).float() * vis_g
++        confidence = torch.ones_like(vis_g)
++        
++        # logging.info(trajs_g)
++        
++        # For confidence: full confidence in GT frames, teacher's confidence in non-GT frames
++        confidence = gt_mask[:, :, 0] * torch.ones_like(vis_g) + \
++                     (1 - gt_mask[:, :, 0]) * confidence
++        
++        gt_percentage = has_gt_points.float().mean().item() * 100
++        logging.info(f"Hybrid GT/teacher: {gt_percentage:.1f}% frames use GT annotations")
++    
+ 
+     vis_g = vis_g > 0.9
+-
+     batch.trajectory = trajs_g
+     batch.visibility = vis_g
+ 
++    # Only skip sample if queries are truly corrupted
++    if (
++        torch.isnan(queries).any()
++        or torch.isnan(trajs_g).any()
++        or queries.abs().max() > 1500
++    ):
++        logging.warning("Invalid queries detected, skipping batch")
++        # Return early with zero loss
++        return {
++            "flow": {
++                "loss": torch.tensor(0.0, device=device), 
++                "predictions": torch.zeros(1, 1, 2, device=device),
++                "queries": queries,
++                "query_frame": torch.zeros(1, dtype=torch.int32, device=device)
++            },
++            "visibility": {"predictions": torch.zeros(1, 1, device=device)}
++        }
++
+     if args.model_name == "cotracker_three":
+-        if (
+-            torch.isnan(queries).any()
+-            or torch.isnan(trajs_g).any()
+-            or queries.abs().max() > 1500
+-        ):
+-            logging.warning("failed_sample")
+-            queries = torch.ones_like(queries).to(queries.device).float()
+-            valids = torch.zeros_like(valids).to(valids.device).float()
+-
+-        tracks, visibility, confidence, train_data = model(
++        tracks, visibility, confidence_pred, train_data = model(
+             video=video, queries=queries, iters=args.train_iters, is_train=True
+         )
+-        coord_predictions, vis_predictions, confidence_predicitons, valid_mask = (
+-            train_data
+-        )
+-
+-        if failed_sample:
+-            valid_mask = torch.zeros_like(vis_g)
+-            logging.warning("Making mask zero for failed sample")
++        coord_predictions, vis_predictions, confidence_predictions, valid_mask = train_data
+ 
+         vis_gts = []
+         invis_gts = []
+@@ -201,6 +331,9 @@ def forward_batch(batch, model, args, teacher_models):
+             gamma=0.8,
+             add_huber_loss=True,
+             loss_only_for_visible=True,
++            flow_mags=flow_mags.unsqueeze(0),  # [1, T, H, W]
++            flow_threshold=3.0,
++            flow_weight=0.1,
+         )
+ 
+         output = {
+@@ -213,6 +346,7 @@ def forward_batch(batch, model, args, teacher_models):
+         output["visibility"] = {
+             "predictions": visibility[0].detach(),
+         }
++        output["seq_name"] = seq_name
+         if not (teacher_model_type == "tapir" or args.train_only_visible_points):
+             seq_loss_invisible = sequence_loss(
+                 coord_predictions,
+@@ -220,10 +354,36 @@ def forward_batch(batch, model, args, teacher_models):
+                 valids_gts,
+                 vis=invis_gts,
+                 gamma=0.8,
+-                add_huber_loss=False,
++                add_huber_loss=True,
+                 loss_only_for_visible=True,
+             )
+             output["flow_invisible"] = {"loss": seq_loss_invisible.mean() * 0.01}
++            
++        
++        # print(output["seq_name"])
++        # print((output["flow"]['predictions']).shape)
++        # print((output["flow"]['predictions'])[0][0])
++        
++        # print(type(traj_gts))
++        # print(len(traj_gts[0][0]))
++        # print(output["flow"]['predictions'].shape[0])
++        
++        # traj_gts: gt for 1st frame of video
++        # print(len(traj_gts))
++        
++        # print((trajs_g.shape))
++        
++        for i in range(output["flow"]['predictions'].shape[0]):
++            if vis_g[0, i, 0]:
++                point = output["flow"]['predictions'][i][0]
++                seq_name = output["seq_name"]
++                frame_id = i
++                
++                gt = trajs_g[0][i][0]
++                
++                # print(f"{frame_id}: {seq_name}: PREDICTED: {point} GT: {gt}")
++        
++        # print(f"0: {output['seq_name']}: PREDICTED: {output['flow']['predictions'][0][0]} GT: {traj_gts[0][0][0][0]}")
+ 
+         return output
+     else:
+@@ -232,14 +392,9 @@ def forward_batch(batch, model, args, teacher_models):
+         )
+         coord_predictions, vis_predictions, valid_mask = train_data
+ 
+-        if failed_sample:
+-            valid_mask = torch.zeros_like(valid_mask)
+-            logging.warning("Making mask zero for failed sample")
+-
+         vis_gts = []
+         traj_gts = []
+         valids_gts = []
+-        delta = 6
+         S = args.sliding_window_len
+         pred_ind = 0
+ 
+@@ -275,9 +430,7 @@ def forward_batch(batch, model, args, teacher_models):
+         batch.trajectory = batch.trajectory * valid_mask[..., None]
+         output = {"flow": {}}
+ 
+-        output["flow"]["predictions"] = (predictions.detach() * valid_mask[..., None])[
+-            0
+-        ]
++        output["flow"]["predictions"] = (predictions.detach() * valid_mask[..., None])[0]
+         output["flow"]["loss"] = seq_loss.mean()
+         output["flow"]["query_frame"] = queries[0, :, 0].cpu().int()
+         output["visibility"] = {
+@@ -285,7 +438,6 @@ def forward_batch(batch, model, args, teacher_models):
+         }
+         return output
+ 
+-
+ class Lite(LightningLite):
+     def run(self, args):
+         def seed_everything(seed: int):
+@@ -306,29 +458,42 @@ class Lite(LightningLite):
+ 
+         g = torch.Generator()
+         g.manual_seed(0)
+-
+-        if self.global_rank == 0:
++               
++        if self.global_rank == 0 and not args.skip_eval:
+             eval_dataloaders = []
+             for ds_name in args.eval_datasets:
+-                eval_dataloaders.append(
+-                    (ds_name, get_eval_dataloader(args.dataset_root, ds_name))
+-                )
++                try:
++                    eval_dataloaders.append(
++                        (ds_name, get_eval_dataloader(args.dataset_root, ds_name))
++                    )
++                except FileNotFoundError:
++                    print(f"Warning: Evaluation dataset {ds_name} not found, skipping")
++                    continue
+             if not args.debug:
+                 final_dataloaders = [dl for dl in eval_dataloaders]
+                 ds_name = "tapvid_kinetics_first"
+-                final_dataloaders.append(
+-                    (ds_name, get_eval_dataloader(args.dataset_root, ds_name))
+-                )
++                try:
++                    final_dataloaders.append(
++                        (ds_name, get_eval_dataloader(args.dataset_root, ds_name))
++                    )
++                except FileNotFoundError:
++                    pass
+ 
+                 ds_name = "tapvid_robotap"
+-                final_dataloaders.append(
+-                    (ds_name, get_eval_dataloader(args.dataset_root, ds_name))
+-                )
++                try:
++                    final_dataloaders.append(
++                        (ds_name, get_eval_dataloader(args.dataset_root, ds_name))
++                    )
++                except FileNotFoundError:
++                    pass
+ 
+                 ds_name = "dynamic_replica"
+-                final_dataloaders.append(
+-                    (ds_name, get_eval_dataloader(args.dataset_root, ds_name))
+-                )
++                try:
++                    final_dataloaders.append(
++                        (ds_name, get_eval_dataloader(args.dataset_root, ds_name))
++                    )
++                except FileNotFoundError:
++                    pass
+             evaluator = Evaluator(args.ckpt_path)
+ 
+             visualizer = Visualizer(
+@@ -339,6 +504,13 @@ class Lite(LightningLite):
+                 tracks_leave_trace=0,
+             )
+ 
++        else:
++            print("SKIPPING EVAL")
++            eval_dataloaders = []
++            final_dataloaders = []
++            evaluator = None
++            visualizer = None
++            
+         if args.model_name == "cotracker":
+             model = CoTracker2(
+                 stride=args.model_stride,
+@@ -370,6 +542,11 @@ class Lite(LightningLite):
+             json.dump(vars(args), file, sort_keys=True, indent=4)
+ 
+         model.cuda()
++        
++        raft_model = raft_large(pretrained=True, progress=False).cuda().eval()
++        for param in raft_model.parameters():
++            param.requires_grad = False
++
+         teacher_models = []
+         from cotracker.datasets import real_dataset
+ 
+@@ -382,6 +559,7 @@ class Lite(LightningLite):
+             data_splits=args.real_data_splits,
+             random_resize=False,
+             limit_samples=args.limit_samples,
++            csv_annotations_path=args.csv_annotations_path
+         )
+ 
+         if args.model_name == "cotracker":
+@@ -434,9 +612,6 @@ class Lite(LightningLite):
+             ("offline_cotracker_three", teacher_model_offline_cot_three)
+         )
+ 
+-        teacher_model_tapir = TAPIRPredictor()
+-        teacher_models.append(("tapir", teacher_model_tapir))
+-
+         train_loader = DataLoader(
+             train_dataset,
+             batch_size=args.batch_size,
+@@ -508,7 +683,7 @@ class Lite(LightningLite):
+         global_batch_num = 0
+         epoch = -1
+ 
+-        if self.global_rank == 0 and args.validate_at_start:
++        if self.global_rank == 0 and args.validate_at_start and evaluator is not None:
+             run_test_eval(
+                 evaluator,
+                 model,
+@@ -533,7 +708,7 @@ class Lite(LightningLite):
+                 assert model.training
+ 
+                 output = forward_batch(
+-                    batch, model, args, teacher_models=teacher_models
++                    batch, model, args, teacher_models=teacher_models, raft_model=raft_model
+                 )
+ 
+                 loss = 0
+@@ -549,7 +724,7 @@ class Lite(LightningLite):
+                             )
+                         if "metrics" in v:
+                             logger.push(v["metrics"], k)
+-                    if total_steps % save_freq == save_freq - 1:
++                    if total_steps % save_freq == save_freq - 1 and visualizer is not None:
+                         visualizer.visualize(
+                             video=batch.video.clone(),
+                             tracks=batch.trajectory.clone(),
+@@ -610,7 +785,7 @@ class Lite(LightningLite):
+                             logging.info(f"Saving file {save_path}")
+                             self.save(save_dict, save_path)
+ 
+-                        if (epoch + 1) % args.evaluate_every_n_epoch == 0:
++                        if (epoch + 1) % args.evaluate_every_n_epoch == 0 and evaluator is not None:
+                             run_test_eval(
+                                 evaluator,
+                                 model,
+@@ -630,9 +805,11 @@ class Lite(LightningLite):
+ 
+             PATH = f"{args.ckpt_path}/{args.model_name}_final.pth"
+             torch.save(model.module.module.state_dict(), PATH)
+-            run_test_eval(
+-                evaluator, model, final_dataloaders, logger.writer, total_steps
+-            )
++            
++            if evaluator is not None and len(final_dataloaders) > 0:
++                run_test_eval(
++                    evaluator, model, final_dataloaders, logger.writer, total_steps
++                )
+             logger.close()
+ 
+ 
+@@ -783,6 +960,14 @@ if __name__ == "__main__":
+         default=5,
+         help="number of extra regular grid points that we sample at training. This number will be squared",
+     )
++    
++    parser.add_argument(
++        "--csv_annotations_path",
++        type=str,
++        default="/home/vkallaku/co-tracker/points_aligned.csv",
++        help="path to CSV file with ground truth point annotations"
++    )
++
+     parser.add_argument(
+         "--train_sift_size",
+         type=int,
+@@ -830,6 +1015,13 @@ if __name__ == "__main__":
+         "--limit_samples", type=int, default=10000, help="limit samples on real data"
+     )
+ 
++    parser.add_argument(
++        "--skip_eval",
++        action="store_true",
++        help="skip evaluation during training"
++    )
++
++
+     args = parser.parse_args()
+     logging.basicConfig(
+         level=logging.INFO,
+@@ -841,7 +1033,7 @@ if __name__ == "__main__":
+ 
+     Lite(
+         strategy=DDPStrategy(find_unused_parameters=False),
+-        devices="auto",
++        devices=[0],
+         accelerator="gpu",
+         precision="bf16" if args.mixed_precision else 32,
+         num_nodes=args.num_nodes,

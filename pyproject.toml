@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fishseg"
+version = "1.0.0"
+description = "Weakly supervised fish segmentation through point-supervised tracking and motion-informed language"
+readme = "README.md"
+requires-python = ">=3.8"
+license = { text = "MIT" }
+authors = [
+    { name = "Vedanth Kallakuri" },
+    { name = "Katherine A. Skinner" },
+]
+dependencies = [
+    "torch>=2.0",
+    "torchvision>=0.15",
+    "numpy>=1.23,<2.0",
+    "opencv-python>=4.6",
+    "scipy>=1.9",
+]
+
+[project.optional-dependencies]
+llm = ["openai>=1.0"]
+
+[tool.setuptools]
+packages = ["fishseg"]
