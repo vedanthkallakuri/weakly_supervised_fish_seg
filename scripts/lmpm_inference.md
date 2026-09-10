@@ -1,4 +1,6 @@
-# Stage 3 — LMPM++ (MeViS) inference
+# LMPM++ (MeViS) inference — candidate-mask generation
+
+The step between phase 2 (language) and phase 3 (post-processing).
 
 Run this inside your **patched** MeViS checkout (`third_party/mevis/mevis_lmpm.patch`
 applied — see `SETUP.md` §4), not from this repo.
@@ -45,7 +47,7 @@ Point this repo at it:
 export FISHSEG_LMPM_INFERENCE=$MEVIS_ROOT/output/mevis/cotracker_pred/inference
 ```
 
-then continue with `scripts/05_select_candidates.py`.
+then continue with `scripts/phase3_postprocess.py`.
 
 > The paper's run used `DATASETS.TEST '("mevis_cotracker_pred_hparam_v1",)'` with
 > the expressions at `datasets/mevis/cotracker_pred_hparam_v1/`. Any of the

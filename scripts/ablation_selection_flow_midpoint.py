@@ -1,8 +1,8 @@
 """Ablation — strict-priority selection: point, else bg-sub/flow midpoint, else largest.
 
-The single-priority-chain predecessor of the 3-signal union in
-``05_select_candidates.py``. Kept for the ablation table: the OR-union of all
-three signals beat this strict fallback chain.
+The single-priority-chain predecessor of the 3-signal union used in phase 3
+(``fishseg.postprocess.select_candidates``). Kept for the ablation table: the
+OR-union of all three signals beat this strict fallback chain.
 
 Usage:
     python scripts/ablation_select_flow_midpoint.py [lmpm_inference_root] [points_csv] [output_root]

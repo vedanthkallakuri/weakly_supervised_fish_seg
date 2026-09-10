@@ -1,8 +1,7 @@
 """RAFT optical-flow + median-background compositing primitives.
 
-Shared by the candidate-selection (stage 4) and mask-refinement (stage 5)
-scripts. Lifted from the original ``refine_lmpm_masks_raft.py`` with the
-hardcoded path constants removed (they now live in :mod:`fishseg.config`).
+Phase-3 primitives (candidate selection + RAFT mask refinement). Hardcoded
+path constants from the original research tree now live in :mod:`fishseg.config`.
 """
 import csv
 

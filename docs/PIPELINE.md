@@ -4,84 +4,77 @@
  seed click (1 per fish)
         │
         ▼
-┌─────────────────────────┐
-│ 1. CoTracker3 (offline) │  fine-tuned on DeepFish Localization clicks
-│    point tracking       │  01_train_cotracker.py / 02_extract_points.py
-└───────────┬─────────────┘  03_export_points_csv.py
-            │  points CSV  (filename, "x,y;x,y;…" every 10 frames)
-            ▼
-┌─────────────────────────┐
-│ 2. LLM referring        │  gpt-4o-mini: static position | positional motion
-│    expression           │  04_generate_expressions.py  →  meta_expressions.json
-└───────────┬─────────────┘
-            │  1 short expression per video
-            ▼
-┌─────────────────────────┐
-│ 3. LMPM++ (MeViS)       │  language-conditioned; saves K=5 candidate tubes
-│    candidate masks      │  third_party/mevis + LMPM_COTRACKER_POINTS_CSV
-└───────────┬─────────────┘  <inference>/<video>/0/candidate_{0..4}/<frame>.png
-            │
-            ▼
-┌─────────────────────────┐
-│ 4. 3-signal selection   │  point ∪ bg-sub-overlap ∪ bg-sub/flow-midpoint
-│    05_select_candidates │  fallback: largest-area candidate      FG 0.806
-└───────────┬─────────────┘
-            ▼
-┌─────────────────────────┐
-│ 5. RAFT refinement      │  bg-composited frame pair → flow → prune still pixels
-│    06_refine_masks      │  threshold 0.12, bg = first 150 frames FG 0.818
-└───────────┬─────────────┘
-            ▼
-┌─────────────────────────┐
-│ 6a shape filter         │  drop thin elongated blobs (pole / mooring line)
-│    07_filter_shape      │  aspect ≥ 6 and width ≤ 130 px         FG 0.834
-├─────────────────────────┤
-│ 6b blob-count filter    │  keep (#tracked points) largest blobs  FG 0.835
-│    08_filter_blob_count │
-├─────────────────────────┤
-│ 6c hole fill            │  fill enclosed interior holes          FG 0.835
-│    09_fill_holes        │                                  → outputs/results/final/
-└─────────────────────────┘
+╔═══ PHASE 1 — point-supervised tracking ═══════════════════════╗
+║  fine-tune CoTracker3 on DeepFish Localization clicks         ║
+║  → track each seed click through its clip                     ║
+║  scripts/phase1_track.py  {train | infer}                     ║
+╚══════════════════════╤═══════════════════════════════════════╝
+                       │  points CSV  (filename, "x,y;x,y;…" every 10 frames)
+                       ▼
+╔═══ PHASE 2 — motion-informed language ════════════════════════╗
+║  gpt-4o-mini: static position | positional-motion expression  ║
+║  scripts/phase2_language.py                                   ║
+╚══════════════════════╤═══════════════════════════════════════╝
+                       │  meta_expressions.json  (1 expression / video)
+                       ▼
+        ─── LMPM++ (MeViS) — external, scripts/lmpm_inference.md ───
+                       │  K=5 ranked candidate masks per scored frame
+                       ▼
+╔═══ PHASE 3 — optical-flow / bg-subtraction post-processing ═══╗
+║  1  select   3-signal union (point ∪ bg-sub ∪ bg-sub+flow)    ║  FG 0.806
+║  2  refine   RAFT flow vs median-background composite          ║  FG 0.818
+║  3  shape    drop thin elongated blobs (pole / mooring line)   ║  FG 0.834
+║  4  count    keep (#tracked points) largest blobs             ║  FG 0.835
+║  5  holes    fill enclosed interior holes                     ║  FG 0.835
+║  scripts/phase3_postprocess.py   →  outputs/results/final/    ║
+╚═══════════════════════════════════════════════════════════════╝
 ```
 
 ## Full run
 
-Assumes `SETUP.md` is done and env vars are exported.
+Assumes `SETUP.md` is done and the env vars are exported.
 
 ```bash
-# ---- stage 1: tracking -------------------------------------------------------
-python scripts/01_train_cotracker.py \
+# ── PHASE 1 ────────────────────────────────────────────────────────────────
+python scripts/phase1_track.py train \
     $COTRACKER_ROOT/checkpoints/baseline_offline.pth \
     $COTRACKER_ROOT/checkpoints/fish_finetuned
-python scripts/02_extract_points.py \
-    $COTRACKER_ROOT/checkpoints/fish_finetuned/model_cotracker_three_000980.pth
-python scripts/03_export_points_csv.py
-#   -> $FISHSEG_OUTPUTS/points_cotracker_pred_test.csv
+python scripts/phase1_track.py infer \
+    $COTRACKER_ROOT/checkpoints/fish_finetuned/model_cotracker_three_000980.pth \
+    $FISHSEG_OUTPUTS/points_cotracker_pred_test.csv
 #   (matches assets/points_cotracker_pred_test.csv for the paper's checkpoint)
 
-# ---- stage 2: language ------------------------------------------------------
+# ── PHASE 2 ────────────────────────────────────────────────────────────────
 export OPENAI_API_KEY=...
-python scripts/04_generate_expressions.py \
+python scripts/phase2_language.py \
     $FISHSEG_OUTPUTS/points_cotracker_pred_test.csv \
     $FISHSEG_OUTPUTS/meta_expressions.json
 #   (matches assets/meta_expressions.json)
 
-# ---- stage 3: LMPM++ inference --------------------------------------------
-# run inside your patched MeViS checkout — see scripts/stage3_lmpm.md
+# ── LMPM++ inference (external) ────────────────────────────────────────────
+# run inside your patched MeViS checkout — see scripts/lmpm_inference.md
 export FISHSEG_LMPM_INFERENCE=$MEVIS_ROOT/output/mevis/<run>/inference
 
-# ---- stages 4-6: selection -> final masks ---------------------------------
-python scripts/05_select_candidates.py
-python scripts/06_refine_masks.py
-python scripts/07_filter_shape.py
-python scripts/08_filter_blob_count.py
-python scripts/09_fill_holes.py
+# ── PHASE 3 ────────────────────────────────────────────────────────────────
+python scripts/phase3_postprocess.py
 
-# ---- eval + inspection ---------------------------------------------------
+# ── eval + inspection ─────────────────────────────────────────────────────
 python scripts/eval_miou.py
 python scripts/diagnostic_overlay.py outputs/results/final outputs/overlays
 ```
 
-To reproduce **only stages 4–6** (the paper's contribution downstream of
-off-the-shelf tracking/LLM/LMPM), skip stages 1–2 and use the shipped
-`assets/*.csv` / `assets/*.json` — they are the exact stage-1/2 outputs.
+To reproduce **only phase 3** (the paper's contribution downstream of
+off-the-shelf tracking / LLM / LMPM), skip phases 1–2 and use the shipped
+`assets/points_cotracker_pred_test.csv` + `assets/meta_expressions.json`.
+
+## Tuning an individual phase-3 step
+
+```python
+from fishseg import postprocess
+
+postprocess.select_candidates(lmpm_root, points_csv, "out/1_selected")
+postprocess.refine_masks("out/1_selected", points_csv, "out/2_refined", threshold=0.15)
+postprocess.filter_shape("out/2_refined", "out/3_shape", ar_threshold=6.0, width_threshold=130)
+postprocess.filter_blob_count("out/3_shape", points_csv, "out/4_count")
+postprocess.fill_holes("out/4_count", "out/final")
+```

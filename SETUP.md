@@ -16,7 +16,7 @@ Download DeepFish (<https://alzayats.github.io/DeepFish/>). You need:
 |---|---|
 | `DeepFish/Segmentation/images/valid/` | eval, diagnostic overlays |
 | `DeepFish/Segmentation/masks/valid/`  | eval (ground truth) |
-| `DeepFish/Localization/points.csv`    | stage 1a training supervision — a copy ships as `assets/points_localization.csv` |
+| `DeepFish/Localization/points.csv`    | phase 1 training supervision — a copy ships as `assets/points_localization.csv` |
 
 Set `export DEEPFISH_ROOT=/path/to/DeepFish`.
 
@@ -39,7 +39,7 @@ All 25 evaluation clips live under `FISHSEG_TEST_VIDEOS` except
 The 96-frame / 25-video leak-free evaluation subset is fixed and ships as
 `assets/test_segmentation_subset.csv` + `assets/segtest_gt_frames.json`.
 
-## 3. Upstream repo — CoTracker3  (stage 1 only)
+## 3. Upstream repo — CoTracker3  (phase 1 only)
 
 ```bash
 git clone https://github.com/facebookresearch/co-tracker
@@ -57,7 +57,7 @@ cp /path/to/this/repo/third_party/cotracker/train_on_real_data.py .
 Download CoTracker3's `baseline_offline.pth` into `co-tracker/checkpoints/`
 (see their README). Then `export COTRACKER_ROOT=/path/to/co-tracker`.
 
-## 4. Upstream repo — MeViS / LMPM++  (stage 3 only)
+## 4. Upstream repo — MeViS / LMPM++  (candidate-mask generation, between phases 2 and 3)
 
 ```bash
 git clone https://github.com/henghuiding/MeViS
@@ -77,11 +77,11 @@ per-frame candidate masks (`candidate_0/`…`candidate_4/`) — the pipeline nee
 those. Download the LMPM++ Swin-Tiny weights per the MeViS README. Then
 `export MEVIS_ROOT=/path/to/MeViS`.
 
-See `scripts/stage3_lmpm.md` for the inference invocation.
+See `scripts/lmpm_inference.md` for the inference invocation.
 
-## 5. LLM — stage 2 only
+## 5. LLM — phase 2 only
 
-`export OPENAI_API_KEY=...` (uses `gpt-4o-mini`). Skip stage 2 entirely by using
+`export OPENAI_API_KEY=...` (uses `gpt-4o-mini`). Skip phase 2 entirely by using
 the shipped `assets/meta_expressions.json`.
 
 ## Environment variables — summary
@@ -89,11 +89,11 @@ the shipped `assets/meta_expressions.json`.
 | var | default | needed for |
 |---|---|---|
 | `DEEPFISH_ROOT` | — | eval, overlays |
-| `FISHSEG_TEST_VIDEOS` / `FISHSEG_TRAIN_VIDEOS` | — | stages 1b, 4, 5 |
-| `FISHSEG_LMPM_INFERENCE` | `outputs/lmpm_inference` | stage 4 |
-| `COTRACKER_ROOT` | — | stages 1a, 1b |
-| `MEVIS_ROOT` | — | stage 3 |
-| `OPENAI_API_KEY` | — | stage 2 |
+| `FISHSEG_TEST_VIDEOS` / `FISHSEG_TRAIN_VIDEOS` | — | phases 1, 3 |
+| `FISHSEG_LMPM_INFERENCE` | `outputs/lmpm_inference` | phase 3 |
+| `COTRACKER_ROOT` | — | phase 1 |
+| `MEVIS_ROOT` | — | LMPM++ step |
+| `OPENAI_API_KEY` | — | phase 2 |
 | `FISHSEG_OUTPUTS` / `FISHSEG_RESULTS` | `outputs/`, `outputs/results/` | all |
 
 Everything else is derived; override any individual path with the matching

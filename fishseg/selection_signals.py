@@ -1,4 +1,4 @@
-"""Candidate-selection signals used by the stage-4 scripts.
+"""Candidate-selection signals used in phase 3 (fishseg.postprocess).
 
   * ``contains_any``       — does a point land on a foreground pixel of a mask?
   * ``bgs_flow_midpoint``  — an independent (tracker-free) fallback point:

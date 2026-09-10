@@ -1,4 +1,4 @@
-"""Stage 2 — motion / position language expressions from the tracked points.
+"""Phase 2 — motion / position language expressions from the tracked points.
 
 For each video, samples first / middle / last tracked frames and asks
 ``gpt-4o-mini`` for a single short referring expression:
@@ -16,7 +16,7 @@ points; regenerate here to reproduce from your own.
 Requires ``OPENAI_API_KEY`` in the environment.
 
 Usage:
-    python scripts/04_generate_expressions.py [points_csv] [output_json]
+    python scripts/phase2_language.py [points_csv] [output_json]
 
     points_csv   default: assets/points_cotracker_pred_test.csv
     output_json  default: $FISHSEG_OUTPUTS/meta_expressions.json

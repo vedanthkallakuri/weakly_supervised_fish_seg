@@ -36,8 +36,8 @@ TEST_VIDEO_DIR = _env_path("FISHSEG_TEST_VIDEOS", "/PATH/TO/DeepFishVideos/test"
 TRAIN_VIDEO_DIR = _env_path("FISHSEG_TRAIN_VIDEOS", "/PATH/TO/DeepFishVideos/train")
 SOURCE_OVERRIDE = {"9892_acanthopagrus_palmaris": str(TRAIN_VIDEO_DIR)}
 
-# Upstream repos — only needed for the stages that call into them
-# (stage 1 = CoTracker3, stage 3 = MeViS/LMPM++).
+# Upstream repos — only needed for the phases that call into them
+# (phase 1 = CoTracker3, LMPM++ step = MeViS).
 COTRACKER_ROOT = _env_path("COTRACKER_ROOT", "/PATH/TO/co-tracker")
 MEVIS_ROOT = _env_path("MEVIS_ROOT", "/PATH/TO/MeViS")
 
@@ -58,13 +58,13 @@ META_EXPRESSIONS_JSON = ASSETS / "meta_expressions.json"
 OUTPUTS = _env_path("FISHSEG_OUTPUTS", REPO_ROOT / "outputs")
 LMPM_INFERENCE_ROOT = _env_path("FISHSEG_LMPM_INFERENCE", OUTPUTS / "lmpm_inference")
 RESULTS_ROOT = _env_path("FISHSEG_RESULTS", OUTPUTS / "results")
-CHECKPOINT_DIR = _env_path("FISHSEG_CHECKPOINTS", REPO_ROOT / "checkpoints")
+CHECKPOINT_DIR = _env_path("FISHSEG_CHECKPOINTS", OUTPUTS / "checkpoints")
 
 # ---------------------------------------------------------------------- constants
 FRAME_STRIDE = 10           # sparse GT-annotation stride in the DeepFish videos
 TARGET_H, TARGET_W = 384, 512   # CoTracker inference resolution for point extraction
 
-# The 25 evaluation videos, in a fixed order (used by the stage-1 scripts).
+# The 25 evaluation videos, in a fixed order (used by phase 1).
 EVAL_VIDEOS = [
     "7117_Chaetodon_vagabundus_3",
     "7117_Lutjanus_a_testclip_far_away_short",

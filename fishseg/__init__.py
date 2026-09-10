@@ -1,6 +1,6 @@
 """Weakly-supervised fish segmentation pipeline — shared library code.
 
-Import surface used by the stage scripts in ``scripts/``:
+Import surface used by the phase scripts in ``scripts/``:
 
     from fishseg import config
     from fishseg.raft_flow import RaftFlow, compute_median_background, ...

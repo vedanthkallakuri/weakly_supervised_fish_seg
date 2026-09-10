@@ -7,20 +7,25 @@ Final masks: `outputs/results/final/`.
 Global IoU here is **pixel-weighted** (Σ intersection / Σ union over all frames),
 not the mean of per-frame IoUs. It is the headline metric in the paper.
 
-## Stage-by-stage chain
+## Phase-3 step-by-step chain
 
-| # | script | output dir | FG global IoU |
+All five steps run from `scripts/phase3_postprocess.py`; the functions live in
+`fishseg/postprocess.py`. Output dirs are under `$FISHSEG_RESULTS/`.
+
+| step | function | output dir | FG global IoU |
 |---|---|---|---:|
-| 4 | `05_select_candidates.py` | `04_selected/` | 0.8063 |
-| 5 | `06_refine_masks.py` | `05_refined/` | 0.8179 |
-| 6a | `07_filter_shape.py` | `06a_shape_filtered/` | 0.8343 |
-| 6b | `08_filter_blob_count.py` | `06b_blob_count_filtered/` | 0.8347 |
-| 6c | `09_fill_holes.py` | `final/` | 0.8347 |
+| 1 | `select_candidates` | `1_selected/` | 0.8063 |
+| 2 | `refine_masks` | `2_flow_refined/` | 0.8179 |
+| 3 | `filter_shape` | `3_shape_filtered/` | 0.8343 |
+| 4 | `filter_blob_count` | `4_blob_count_filtered/` | 0.8347 |
+| 5 | `fill_holes` | `final/` | 0.8347 |
 
-### 1. Fine-tuned CoTracker3
+# Phase 1 — point-supervised tracking
+
+## Fine-tuned CoTracker3
 
 `third_party/cotracker/train_on_real_data.py` applied to a CoTracker3 checkout;
-train with `scripts/01_train_cotracker.py`. Key points:
+train with `python scripts/phase1_track.py train`. Key points:
 
 * excludes the two leaked training clips — `9892_acanthopagrus_palmaris.mp4`
   (whole-video overlap with a test clip) and
@@ -36,17 +41,17 @@ train with `scripts/01_train_cotracker.py`. Key points:
 * checkpoint used in the paper: step 980
   (`model_cotracker_three_000980.pth`).
 
-### 2. Predicted points
+## Predicted points
 
-`scripts/02_extract_points.py` + `scripts/03_export_points_csv.py`. Seeds each
-of the 25 videos with its manual click(s) from `assets/seed_points.csv` at the
-query frame, tracks through the clip at 512×384, rescales to source resolution,
-samples every `FRAME_STRIDE = 10` frames. Shipped result:
+`python scripts/phase1_track.py infer <checkpoint>`. Seeds each of the 25 videos
+with its manual click(s) from `assets/seed_points.csv` at the query frame,
+tracks through the clip at 512×384, rescales to source resolution, samples every
+`FRAME_STRIDE = 10` frames. Shipped result:
 `assets/points_cotracker_pred_test.csv`.
 
-### 3. Language expressions
+# Phase 2 — motion-informed language
 
-`scripts/04_generate_expressions.py`, `gpt-4o-mini`. Shipped result:
+`python scripts/phase2_language.py`, `gpt-4o-mini`. Shipped result:
 `assets/meta_expressions.json` (already includes the two-fish fix). Two design
 choices that mattered:
 
@@ -59,18 +64,23 @@ choices that mattered:
   only one of the two fish. This was the first visual-inspection-driven fix
   that produced a real jump.
 
-### 4. LMPM++ inference
+# LMPM++ inference (external — `scripts/lmpm_inference.md`)
 
 MeViS/LMPM++ with `third_party/mevis/mevis_lmpm.patch` applied. The
 `evaluator.py` change saves the K=5 candidate masks per frame
-(`<inference>/<video>/0/candidate_{0..4}/<frame>.png` + `score.txt`) — stage 4
+(`<inference>/<video>/0/candidate_{0..4}/<frame>.png` + `score.txt`) — phase 3
 needs them. Point CSV passed via `LMPM_COTRACKER_POINTS_CSV`.
 
 **LMPM++ inference is mildly non-deterministic** (~0.03–0.04 FG IoU run-to-run
 on a full independent rerun). Isolate the effect of any downstream change by
 holding the inference output fixed, not by comparing fresh end-to-end runs.
 
-### 5. Candidate selection — 3-signal union (`05_select_candidates.py`)
+# Phase 3 — optical-flow / bg-subtraction post-processing
+
+Everything below runs from `scripts/phase3_postprocess.py` (functions in
+`fishseg/postprocess.py`).
+
+## Step 1 — candidate selection (3-signal union, `select_candidates`)
 
 Union every candidate matched by ANY of:
 
@@ -82,9 +92,9 @@ Union every candidate matched by ANY of:
 
 Fallback when nothing matches: largest-area candidate. FG 0.8063 on its own.
 Two-signal and single-signal (strict-priority) variants all scored lower — see
-`scripts/ablation_select_flow_midpoint.py`.
+`scripts/ablation_selection_flow_midpoint.py`.
 
-### 6. RAFT refinement (`06_refine_masks.py`)
+## Step 2 — RAFT refinement (`refine_masks`)
 
 Refines the **selected** masks (not the raw union of 5). Swept + bracketed
 optima, baked in as defaults:
@@ -100,7 +110,7 @@ optima, baked in as defaults:
   independent version scored 0.7726 here (it does help when refining the
   raw union-of-5, a different mask source).
 
-### 6a. Shape filter (`07_filter_shape.py`) — the largest single jump, +0.016
+## Step 3 — shape filter (`filter_shape`) — the largest single jump, +0.016
 
 Removes thin elongated blobs (submerged pole / mooring line that some
 candidates segment instead of the fish). Per blob via `cv2.minAreaRect`:
@@ -113,10 +123,11 @@ true fish blob, aspect never exceeds ~5.5, and above aspect 3 the blob is always
 width ≤ 98 px. 6.0 / 130 sits in the middle of both empty gaps. Removed 13 blobs
 across 9 frames; none of those frames emptied (a real fish blob remained).
 
-**Must run before 6b** — a long rod can out-area the true fish, so blob-count's
-keep-largest-N would keep the rod and discard the fish.
+**Must run before step 4** — a long rod can out-area the true fish, so
+blob-count's keep-largest-N would keep the rod and discard the fish. This
+ordering is fixed inside `run_pipeline`.
 
-### 6b. Blob-count filter (`08_filter_blob_count.py`)
+## Step 4 — blob-count filter (`filter_blob_count`)
 
 Expected fish count = number of tracked points in the frame (1 or 2 here). Keep
 that many largest-area connected components, drop the rest. Never drops a
@@ -124,12 +135,12 @@ frame's only blob. 50/96 frames trimmed. **Ordering matters:** on the
 pre-shape-filter chain, refine→blobfilter (0.8240) beat blobfilter→refine
 (0.8221), blobfilter→refine→blobfilter (0.8238), and blobfilter alone (0.8182).
 
-### 6c. Hole filling (`09_fill_holes.py`)
+## Step 5 — hole filling (`fill_holes`)
 
 `scipy.ndimage.binary_fill_holes` per frame. On the earlier (no-shape-filter)
 chain it added ~8.2 k px for +0.0006; on the final chain it adds 0 px (shape +
 blob-count left no interior holes). Kept as a free no-op safety net. Commutes
-with 6b.
+with step 4.
 
 ## What was tried and did NOT beat this (don't repeat)
 
@@ -145,9 +156,10 @@ with 6b.
   keeping the largest-area guess. Of the 17 fallback frames, only 9 were
   genuinely wrong; nulling all 17 lost more than it gained. The blob-count
   filter is the version of this idea that worked (trims *blobs*, not *frames*).
-* **Absolute-area blob filter** (`ablation_filter_area.py`): changed FG IoU by
-  < 0.0001 on the final masks — the surviving specks (5–91 px) are already too
-  small to matter for a pixel-weighted metric. Not adopted.
+* **Absolute-area blob filter** (remove blobs below N px, never the largest):
+  changed FG IoU by < 0.0001 on the final masks — the surviving specks
+  (5–91 px) are already too small to matter for a pixel-weighted metric. Not
+  adopted, not included.
 * **Filling holes before refinement** instead of after: FG 0.8247 vs 0.8246 on
   the earlier chain — indistinguishable, extra step for nothing.
 
